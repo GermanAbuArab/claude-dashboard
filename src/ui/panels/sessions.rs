@@ -1,0 +1,55 @@
+use ratatui::{
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState},
+    Frame,
+};
+
+use crate::app::App;
+use crate::utils::format::truncate;
+
+pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
+    let items: Vec<ListItem> = app
+        .sessions
+        .iter()
+        .map(|s| {
+            let bullet = if s.is_active { "●" } else { "◌" };
+            let bullet_style = if s.is_active {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+
+            let max_label = area.width.saturating_sub(6) as usize;
+            let label = truncate(&s.label, max_label);
+
+            let line = Line::from(vec![
+                Span::styled(format!("{} ", bullet), bullet_style),
+                Span::raw(label),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let block = Block::default()
+        .title(" Active Sessions ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Blue));
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("► ");
+
+    let mut state = ListState::default();
+    if !app.sessions.is_empty() {
+        state.select(Some(app.selected));
+    }
+
+    frame.render_stateful_widget(list, area, &mut state);
+}

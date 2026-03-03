@@ -1,0 +1,202 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::utils::path_encoder::{dir_matches_cwd, label_from_dir_name};
+
+const PROJECTS_DIR_SUFFIX: &str = ".claude/projects";
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub pid: Option<u32>,
+    pub cwd: String,
+    pub project_dir: String,
+    pub label: String,
+    pub session_id: Option<String>,
+    pub last_active_ms: Option<u64>,
+    pub is_active: bool,
+}
+
+/// Run `ps aux` and return all Claude PIDs (bare `claude` binary only).
+fn get_claude_pids() -> Vec<u32> {
+    let output = match Command::new("ps").arg("aux").output() {
+        Ok(o) => o,
+        Err(_) => return vec![],
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut pids = vec![];
+    for line in stdout.lines() {
+        if !line.contains("claude") || line.contains("grep") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 11 {
+            continue;
+        }
+        let cmd_parts = &parts[10..];
+        let cmd = cmd_parts[0];
+        // Only match bare `claude` binary (not claude-dashboard, grep, etc.)
+        if cmd == "claude" || cmd.ends_with("/claude") {
+            if let Ok(pid) = parts[1].parse::<u32>() {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+/// Get the working directory of a process via `lsof -p PID`.
+fn get_cwd_for_pid(pid: u32) -> Option<String> {
+    let output = Command::new("lsof")
+        .args(["-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        // lsof format: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+        if parts.len() > 8 && parts[3] == "cwd" {
+            return Some(parts[8..].join(" "));
+        }
+    }
+    None
+}
+
+/// Find the most recently modified *.jsonl in a project dir.
+fn latest_jsonl(project_path: &Path) -> Option<(String, u64)> {
+    let entries = fs::read_dir(project_path).ok()?;
+    let mut best: Option<(String, u64)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".jsonl") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if best.as_ref().is_none_or(|(_, m)| mtime > *m) {
+            let session_id = name.trim_end_matches(".jsonl").to_string();
+            best = Some((session_id, mtime));
+        }
+    }
+    best
+}
+
+/// Find the Claude projects dir: ~/`.claude/projects`.
+fn projects_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    Path::new(&home).join(PROJECTS_DIR_SUFFIX)
+}
+
+/// List all project directory names under ~/.claude/projects.
+fn all_project_dirs(base: &Path) -> Vec<String> {
+    fs::read_dir(base)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Find which project dir name corresponds to a cwd.
+fn find_project_dir(base: &Path, cwd: &str) -> Option<String> {
+    all_project_dirs(base)
+        .into_iter()
+        .find(|d| dir_matches_cwd(d, cwd))
+}
+
+/// Collect all active + recent sessions.
+pub fn get_sessions() -> Vec<Session> {
+    let base = projects_dir();
+    let pids = get_claude_pids();
+    let mut sessions: Vec<Session> = vec![];
+    let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Active processes
+    for pid in &pids {
+        let cwd = get_cwd_for_pid(*pid).unwrap_or_default();
+        let project_dir = if cwd.is_empty() {
+            None
+        } else {
+            find_project_dir(&base, &cwd)
+        };
+
+        let label = project_dir
+            .as_deref()
+            .map(label_from_dir_name)
+            .unwrap_or_else(|| {
+                if cwd.is_empty() {
+                    format!("PID {}", pid)
+                } else {
+                    Path::new(&cwd)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| cwd.clone())
+                }
+            });
+
+        let (session_id, last_active_ms) = project_dir
+            .as_deref()
+            .and_then(|d| latest_jsonl(&base.join(d)))
+            .map(|(sid, ms)| (Some(sid), Some(ms)))
+            .unwrap_or((None, None));
+
+        if let Some(ref d) = project_dir {
+            seen_dirs.insert(d.clone());
+        }
+
+        sessions.push(Session {
+            pid: Some(*pid),
+            cwd: cwd.clone(),
+            project_dir: project_dir.unwrap_or_default(),
+            label,
+            session_id,
+            last_active_ms,
+            is_active: true,
+        });
+    }
+
+    // Recent inactive project dirs (last 7 days)
+    let cutoff_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .saturating_sub(7 * 24 * 60 * 60 * 1000);
+
+    for dir in all_project_dirs(&base) {
+        if seen_dirs.contains(&dir) {
+            continue;
+        }
+        if let Some((session_id, mtime)) = latest_jsonl(&base.join(&dir)) {
+            if mtime < cutoff_ms {
+                continue;
+            }
+            sessions.push(Session {
+                pid: None,
+                cwd: String::new(),
+                project_dir: dir.clone(),
+                label: label_from_dir_name(&dir),
+                session_id: Some(session_id),
+                last_active_ms: Some(mtime),
+                is_active: false,
+            });
+        }
+    }
+
+    // Sort: active first, then by last_active_ms desc
+    sessions.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| b.last_active_ms.cmp(&a.last_active_ms))
+    });
+
+    sessions
+}
