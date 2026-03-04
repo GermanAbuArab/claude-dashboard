@@ -156,10 +156,11 @@ fn read_tail_lines_reversed(path: &Path) -> Vec<String> {
 /// Skips non-conversation event types (progress, summary, system, etc.)
 /// and inspects the most recent "user" or "assistant" outer-level entry.
 ///
-///   mtime < 8s                                                         → Working
-///   Last outer type == "assistant" + AskUserQuestion tool use          → WaitingForInput
-///   Last outer type == "assistant" (no AskUserQuestion)                → Paused
-///   Last outer type == "user"                                          → Working
+///   mtime < 8s                                                              → Working
+///   Last outer type == "assistant" with any tool_use in content            → WaitingForInput
+///     (covers both AskUserQuestion dialogs and Bash/tool permission prompts)
+///   Last outer type == "assistant" with text-only content                  → Paused
+///   Last outer type == "user"                                               → Working
 fn detect_status(project_dir: &str, session_id: &str, base: &Path) -> SessionStatus {
     let path = base.join(project_dir).join(format!("{}.jsonl", session_id));
 
@@ -175,11 +176,13 @@ fn detect_status(project_dir: &str, session_id: &str, base: &Path) -> SessionSta
         return SessionStatus::Working;
     }
 
-    // File is idle — check if last assistant message used AskUserQuestion tool
+    // File is idle — any pending tool_use means Claude is waiting for user action
+    // (tool permission approval or AskUserQuestion dialog).
+    // Text-only last assistant entry means Claude finished its turn normally.
     let lines = read_tail_lines_reversed(&path);
     for line in &lines {
         if line.contains(",\"type\":\"assistant\"") {
-            return if line.contains("\"name\":\"AskUserQuestion\"") {
+            return if line.contains("\"type\":\"tool_use\"") {
                 SessionStatus::WaitingForInput
             } else {
                 SessionStatus::Paused
