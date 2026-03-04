@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,6 +7,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::utils::path_encoder::{dir_matches_cwd, label_from_dir_name};
 
 const PROJECTS_DIR_SUFFIX: &str = ".claude/projects";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionStatus {
+    /// Claude is actively writing to the JSONL (streaming/tools).
+    Working,
+    /// Claude finished and asked a question — needs user answer to continue.
+    WaitingForInput,
+    /// Claude finished its turn, no pending question.
+    Paused,
+    /// Cannot determine status.
+    Unknown,
+}
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -16,6 +29,7 @@ pub struct Session {
     pub session_id: Option<String>,
     pub last_active_ms: Option<u64>,
     pub is_active: bool,
+    pub status: SessionStatus,
 }
 
 /// Run `ps aux` and return all Claude PIDs (bare `claude` binary only).
@@ -113,6 +127,71 @@ fn find_project_dir(base: &Path, cwd: &str) -> Option<String> {
         .find(|d| dir_matches_cwd(d, cwd))
 }
 
+/// Read the tail of a file reversed (without loading the whole file).
+///
+/// Reads up to 512 KB from the end and returns all non-empty lines newest-first.
+/// No line-count cap — the caller breaks as soon as it finds the entry it needs.
+fn read_tail_lines_reversed(path: &Path) -> Vec<String> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return vec![],
+    };
+    let size = match file.metadata().map(|m| m.len()) {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    // 512 KB — large enough to skip past a dense burst of progress events
+    let _ = file.seek(SeekFrom::Start(size.saturating_sub(524288)));
+    let mut buf = String::new();
+    let _ = file.read_to_string(&mut buf);
+    buf.lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .map(String::from)
+        .collect()
+}
+
+/// Determine session status by scanning the last conversation entries.
+///
+/// Skips non-conversation event types (progress, summary, system, etc.)
+/// and inspects the most recent "user" or "assistant" outer-level entry.
+///
+///   mtime < 8s                                                         → Working
+///   Last outer type == "assistant" + AskUserQuestion tool use          → WaitingForInput
+///   Last outer type == "assistant" (no AskUserQuestion)                → Paused
+///   Last outer type == "user"                                          → Working
+fn detect_status(project_dir: &str, session_id: &str, base: &Path) -> SessionStatus {
+    let path = base.join(project_dir).join(format!("{}.jsonl", session_id));
+
+    // If the file was written in the last 8 seconds, Claude is actively streaming
+    let age_ms = fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(u128::MAX);
+
+    if age_ms < 8000 {
+        return SessionStatus::Working;
+    }
+
+    // File is idle — check if last assistant message used AskUserQuestion tool
+    let lines = read_tail_lines_reversed(&path);
+    for line in &lines {
+        if line.contains(",\"type\":\"assistant\"") {
+            return if line.contains("\"name\":\"AskUserQuestion\"") {
+                SessionStatus::WaitingForInput
+            } else {
+                SessionStatus::Paused
+            };
+        }
+        if line.contains(",\"type\":\"user\"") {
+            return SessionStatus::Working;
+        }
+    }
+    SessionStatus::Paused
+}
+
 /// Collect all active + recent sessions.
 pub fn get_sessions() -> Vec<Session> {
     let base = projects_dir();
@@ -153,6 +232,11 @@ pub fn get_sessions() -> Vec<Session> {
             seen_dirs.insert(d.clone());
         }
 
+        let status = match (&project_dir, &session_id) {
+            (Some(d), Some(sid)) => detect_status(d, sid, &base),
+            _ => SessionStatus::Unknown,
+        };
+
         sessions.push(Session {
             pid: Some(*pid),
             cwd: cwd.clone(),
@@ -161,6 +245,7 @@ pub fn get_sessions() -> Vec<Session> {
             session_id,
             last_active_ms,
             is_active: true,
+            status,
         });
     }
 
@@ -187,6 +272,7 @@ pub fn get_sessions() -> Vec<Session> {
                 session_id: Some(session_id),
                 last_active_ms: Some(mtime),
                 is_active: false,
+                status: SessionStatus::Unknown,
             });
         }
     }
