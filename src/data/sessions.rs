@@ -156,7 +156,7 @@ fn read_tail_lines_reversed(path: &Path) -> Vec<String> {
 /// Skips non-conversation event types (progress, summary, system, etc.)
 /// and inspects the most recent "user" or "assistant" outer-level entry.
 ///
-///   mtime < 8s                                                              → Working
+///   mtime < 1s                                                              → Working
 ///   Last outer type == "assistant" with any tool_use in content            → WaitingForInput
 ///     (covers both AskUserQuestion dialogs and Bash/tool permission prompts)
 ///   Last outer type == "assistant" with text-only content                  → Paused
@@ -164,7 +164,7 @@ fn read_tail_lines_reversed(path: &Path) -> Vec<String> {
 fn detect_status(project_dir: &str, session_id: &str, base: &Path) -> SessionStatus {
     let path = base.join(project_dir).join(format!("{}.jsonl", session_id));
 
-    // If the file was written in the last 8 seconds, Claude is actively streaming
+    // If the file was written in the last second, Claude is actively streaming
     let age_ms = fs::metadata(&path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -172,7 +172,7 @@ fn detect_status(project_dir: &str, session_id: &str, base: &Path) -> SessionSta
         .map(|d| d.as_millis())
         .unwrap_or(u128::MAX);
 
-    if age_ms < 8000 {
+    if age_ms < 1000 {
         return SessionStatus::Working;
     }
 
