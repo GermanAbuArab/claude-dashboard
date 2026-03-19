@@ -2,11 +2,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use crate::utils::path_encoder::{dir_matches_cwd, label_from_dir_name};
-
-const PROJECTS_DIR_SUFFIX: &str = ".claude/projects";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionStatus {
@@ -25,11 +23,63 @@ pub struct Session {
     pub pid: Option<u32>,
     pub cwd: String,
     pub project_dir: String,
+    pub profile: String,
     pub label: String,
     pub session_id: Option<String>,
     pub last_active_ms: Option<u64>,
     pub is_active: bool,
     pub status: SessionStatus,
+    pub context_tokens: Option<u64>,
+    pub context_percent: Option<f32>,
+}
+
+/// A Claude config directory that contains a `projects/` subdir.
+struct ProfileProjects {
+    /// e.g. "roku", "personal", "blend", or "default"
+    name: String,
+    /// absolute path to the `projects/` subdir
+    base: PathBuf,
+}
+
+/// Derive a human-readable profile name from a `.claude*` directory name.
+fn profile_name(dir_name: &str) -> String {
+    if dir_name == ".claude" {
+        "default".to_string()
+    } else {
+        dir_name
+            .strip_prefix(".claude-")
+            .unwrap_or(dir_name)
+            .to_string()
+    }
+}
+
+/// Scan `~` for all `.claude` and `.claude-*` directories that contain a `projects/` subdir.
+fn all_profile_projects() -> Vec<ProfileProjects> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let home_path = Path::new(&home);
+    let mut profiles = vec![];
+    let entries = match fs::read_dir(home_path) {
+        Ok(e) => e,
+        Err(_) => return profiles,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name != ".claude" && !name.starts_with(".claude-") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let projects = path.join("projects");
+        if projects.is_dir() {
+            profiles.push(ProfileProjects {
+                name: profile_name(&name),
+                base: projects,
+            });
+        }
+    }
+    profiles
 }
 
 /// Run `ps aux` and return all Claude PIDs (bare `claude` binary only).
@@ -77,6 +127,44 @@ fn get_cwd_for_pid(pid: u32) -> Option<String> {
     None
 }
 
+/// Detect which profile a Claude process is using by checking which history.jsonl it has open.
+/// Returns the profile name (e.g., "roku", "personal", "default") or None if not found.
+fn get_profile_for_pid(pid: u32) -> Option<String> {
+    let output = Command::new("lsof")
+        .args(["-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // Look for lines containing "history.jsonl"
+    for line in stdout.lines() {
+        if !line.contains("history.jsonl") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() <= 8 {
+            continue;
+        }
+        // Extract the full path (from column 8 onwards)
+        let path = parts[8..].join(" ");
+
+        // Extract profile from path like "/Users/foo/.claude-roku/history.jsonl"
+        if let Some(home_idx) = path.rfind("/.claude") {
+            let after_claude = &path[home_idx + 8..]; // skip "/.claude" → "-roku/history.jsonl" or "/history.jsonl"
+            if after_claude.starts_with('-') {
+                // .claude-roku/history.jsonl → extract "roku"
+                if let Some(slash_idx) = after_claude.find('/') {
+                    return Some(after_claude[1..slash_idx].to_string());
+                }
+            } else if after_claude.starts_with('/') {
+                // Just .claude/history.jsonl → default profile
+                return Some("default".to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Find the most recently modified *.jsonl in a project dir.
 fn latest_jsonl(project_path: &Path) -> Option<(String, u64)> {
     let entries = fs::read_dir(project_path).ok()?;
@@ -101,13 +189,7 @@ fn latest_jsonl(project_path: &Path) -> Option<(String, u64)> {
     best
 }
 
-/// Find the Claude projects dir: ~/`.claude/projects`.
-fn projects_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    Path::new(&home).join(PROJECTS_DIR_SUFFIX)
-}
-
-/// List all project directory names under ~/.claude/projects.
+/// List all project directory names under a given projects base dir.
 fn all_project_dirs(base: &Path) -> Vec<String> {
     fs::read_dir(base)
         .map(|entries| {
@@ -149,6 +231,31 @@ fn read_tail_lines_reversed(path: &Path) -> Vec<String> {
         .rev()
         .map(String::from)
         .collect()
+}
+
+/// Count total input tokens from a session's .jsonl file.
+/// Reads the entire file and sums up all input_tokens from usage blocks.
+fn count_session_tokens(project_dir: &str, session_id: &str, base: &Path) -> Option<u64> {
+    let path = base.join(project_dir).join(format!("{}.jsonl", session_id));
+    let content = fs::read_to_string(&path).ok()?;
+
+    let mut total_tokens = 0u64;
+    for line in content.lines() {
+        // Look for "input_tokens": number in each line
+        if let Some(start) = line.find("\"input_tokens\":") {
+            let after = &line[start + 15..];
+            let end = after.find(|c: char| !c.is_numeric()).unwrap_or(after.len());
+            if let Ok(tokens) = after[..end].trim().parse::<u64>() {
+                total_tokens += tokens;
+            }
+        }
+    }
+
+    if total_tokens > 0 {
+        Some(total_tokens)
+    } else {
+        None
+    }
 }
 
 /// Determine session status by scanning the last conversation entries.
@@ -195,23 +302,63 @@ fn detect_status(project_dir: &str, session_id: &str, base: &Path) -> SessionSta
     SessionStatus::Paused
 }
 
-/// Collect all active + recent sessions.
+/// Collect all active sessions (only show processes with PIDs).
 pub fn get_sessions() -> Vec<Session> {
-    let base = projects_dir();
+    let profiles = all_profile_projects();
     let pids = get_claude_pids();
     let mut sessions: Vec<Session> = vec![];
-    let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Track (profile, project_dir) pairs already added from active processes
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
-    // Active processes
+    // Active processes — detect profile from open history.jsonl, then match CWD
     for pid in &pids {
         let cwd = get_cwd_for_pid(*pid).unwrap_or_default();
-        let project_dir = if cwd.is_empty() {
-            None
+
+        // Detect which profile this process is using by checking open history.jsonl
+        let detected_profile = get_profile_for_pid(*pid);
+
+        // Find the profile and project dir
+        let matched = if let Some(ref prof) = detected_profile {
+            // Find the profile with this name
+            profiles.iter().find(|p| &p.name == prof).and_then(|p| {
+                if cwd.is_empty() {
+                    None
+                } else {
+                    find_project_dir(&p.base, &cwd).map(|d| (&p.name, &p.base, d))
+                }
+            })
+        } else if !cwd.is_empty() {
+            // Fallback: search all profiles
+            profiles
+                .iter()
+                .find_map(|p| find_project_dir(&p.base, &cwd).map(|d| (&p.name, &p.base, d)))
         } else {
-            find_project_dir(&base, &cwd)
+            None
         };
 
-        let label = project_dir
+        let (profile_name, base, project_dir_opt) = match matched {
+            Some((name, base, dir)) => (name.clone(), base.clone(), Some(dir)),
+            None => (
+                detected_profile.unwrap_or_else(|| "default".to_string()),
+                // Use first profile's base as fallback
+                profiles
+                    .first()
+                    .map(|p| p.base.clone())
+                    .unwrap_or_else(|| PathBuf::from("/tmp")),
+                None,
+            ),
+        };
+
+        // Skip if we've already added a session for this (profile, project_dir)
+        if let Some(ref d) = project_dir_opt {
+            let key = (profile_name.clone(), d.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.insert(key);
+        }
+
+        let label = project_dir_opt
             .as_deref()
             .map(label_from_dir_name)
             .unwrap_or_else(|| {
@@ -225,60 +372,44 @@ pub fn get_sessions() -> Vec<Session> {
                 }
             });
 
-        let (session_id, last_active_ms) = project_dir
+        let (session_id, last_active_ms) = project_dir_opt
             .as_deref()
             .and_then(|d| latest_jsonl(&base.join(d)))
             .map(|(sid, ms)| (Some(sid), Some(ms)))
             .unwrap_or((None, None));
 
-        if let Some(ref d) = project_dir {
-            seen_dirs.insert(d.clone());
-        }
-
-        let status = match (&project_dir, &session_id) {
+        let status = match (&project_dir_opt, &session_id) {
             (Some(d), Some(sid)) => detect_status(d, sid, &base),
             _ => SessionStatus::Unknown,
         };
 
+        // Calculate context usage
+        let context_tokens = match (&project_dir_opt, &session_id) {
+            (Some(d), Some(sid)) => count_session_tokens(d, sid, &base),
+            _ => None,
+        };
+
+        let context_percent = context_tokens.map(|tokens| {
+            // Sonnet 4.5 has 200K context limit
+            (tokens as f32 / 200_000.0) * 100.0
+        });
+
         sessions.push(Session {
             pid: Some(*pid),
             cwd: cwd.clone(),
-            project_dir: project_dir.unwrap_or_default(),
+            project_dir: project_dir_opt.unwrap_or_default(),
+            profile: profile_name,
             label,
             session_id,
             last_active_ms,
             is_active: true,
             status,
+            context_tokens,
+            context_percent,
         });
     }
 
-    // Recent inactive project dirs (last 7 days)
-    let cutoff_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-        .saturating_sub(7 * 24 * 60 * 60 * 1000);
-
-    for dir in all_project_dirs(&base) {
-        if seen_dirs.contains(&dir) {
-            continue;
-        }
-        if let Some((session_id, mtime)) = latest_jsonl(&base.join(&dir)) {
-            if mtime < cutoff_ms {
-                continue;
-            }
-            sessions.push(Session {
-                pid: None,
-                cwd: String::new(),
-                project_dir: dir.clone(),
-                label: label_from_dir_name(&dir),
-                session_id: Some(session_id),
-                last_active_ms: Some(mtime),
-                is_active: false,
-                status: SessionStatus::Unknown,
-            });
-        }
-    }
+    // Skip inactive sessions - only show active processes
 
     // Sort: active first, then by last_active_ms desc
     sessions.sort_by(|a, b| {

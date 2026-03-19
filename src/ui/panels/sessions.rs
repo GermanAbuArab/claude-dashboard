@@ -21,11 +21,26 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(Color::DarkGray)
             };
 
-            let max_label = area.width.saturating_sub(6) as usize;
+            // Profile badge
+            let profile_label = if s.profile.is_empty() {
+                "default"
+            } else {
+                &s.profile
+            };
+            let profile_color = match profile_label {
+                "roku" => Color::Magenta,
+                "personal" => Color::Red,
+                "blend" => Color::LightBlue,
+                _ => Color::Gray,
+            };
+            let badge = format!("[{}] ", profile_label);
+
+            let max_label = area.width.saturating_sub(6 + badge.len() as u16) as usize;
             let label = truncate(&s.label, max_label);
 
             let line = Line::from(vec![
                 Span::styled(format!("{} ", bullet), bullet_style),
+                Span::styled(badge, Style::default().fg(profile_color)),
                 Span::raw(label),
             ]);
             ListItem::new(line)
